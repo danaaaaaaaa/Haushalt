@@ -49,6 +49,7 @@ class Icons {
     check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
     close: '<path d="M6 6l12 12M18 6 6 18"/>',
     edit: '<path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="m13.5 8.5 3 3"/>',
+    chevron: '<path d="m6 9 6 6 6-6"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
     tag: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.2"/>'
   };
@@ -160,6 +161,8 @@ class ScoreCalculator {
   };
 
   static intervalDays(task) { return task.intervalValue * ScoreCalculator.UNITS[task.intervalUnit].days; }
+  // Verbleibende Zeit bis zur Fälligkeit in Millisekunden (negativ = überfällig)
+  static remaining(task, now) { return ScoreCalculator.intervalDays(task) * DAY - (now - task.lastDone); }
   static ratio(task, now) { return (now - task.lastDone) / (ScoreCalculator.intervalDays(task) * DAY); }
 
   static state(ratio) { return ratio < 0.75 ? "green" : ratio < 1 ? "yellow" : "red"; }
@@ -211,41 +214,58 @@ class Modal {
     Toast.hide(true); // Hinweis nicht über dem Dialog stehen lassen
     const sheet = h("div", { class: "sheet" });
     const overlay = h("div", { class: "overlay", id: "modal", onclick: (e) => { if (e.target === overlay) Modal.close(); } }, sheet);
-    sheet.append(Modal.grabber(sheet, overlay), ...content);
+    sheet.append(h("div", { class: "grabber", role: "button", "aria-label": "Schließen" }), ...content);
+    Modal.enableDrag(sheet, overlay);
     document.body.append(overlay);
   }
   static close() { document.getElementById("modal")?.remove(); }
 
-  // Griff oben am Dialog: nach unten ziehen (oder antippen) schließt das Fenster,
-  // bei zu kurzem Ziehen springt es zurück
-  static grabber(sheet, overlay) {
-    const grab = h("div", { class: "grabber", role: "button", "aria-label": "Schließen" });
-    let startY = null, dy = 0;
+  // Das Fenster lässt sich an beliebiger Stelle nach unten ziehen und schließen.
+  // Ein kurzes Antippen von Knöpfen und Feldern funktioniert weiter normal: gezogen wird erst
+  // nach ca. 8 px Bewegung, und nur bei überwiegend senkrechter Bewegung nach unten.
+  static enableDrag(sheet, overlay) {
+    let tracking = false, mode = null;       // mode: null = noch offen, "drag" = wird gezogen, "none" = andere Geste
+    let startX = 0, startY = 0, lastY = 0, lastT = 0, velocity = 0, fromGrabber = false;
 
-    grab.addEventListener("pointerdown", (e) => {
-      startY = e.clientY; dy = 0;
-      grab.setPointerCapture(e.pointerId);
-      sheet.style.transition = "none";
-    });
-    grab.addEventListener("pointermove", (e) => {
-      if (startY === null) return;
-      dy = Math.max(0, e.clientY - startY); // nur nach unten
-      sheet.style.transform = `translateY(${dy}px)`;
-    });
-    const finish = (cancelled) => {
-      if (startY === null) return;
-      startY = null;
+    const close = () => {
       sheet.style.transition = "transform .2s ease";
-      if (!cancelled && (dy > 80 || dy < 4)) { // weit gezogen oder nur angetippt -> schließen
-        sheet.style.transform = "translateY(110%)";
-        setTimeout(() => overlay.remove(), 180);
-      } else {
+      sheet.style.transform = "translateY(110%)";
+      setTimeout(() => overlay.remove(), 180);
+    };
+
+    sheet.addEventListener("pointerdown", (e) => {
+      tracking = true; mode = null; velocity = 0;
+      startX = e.clientX; startY = lastY = e.clientY; lastT = e.timeStamp;
+      fromGrabber = !!e.target.closest(".grabber");
+    });
+    sheet.addEventListener("pointermove", (e) => {
+      if (!tracking) return;
+      const dx = e.clientX - startX, dy = e.clientY - startY;
+      if (mode === null) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return; // noch ein Tippen
+        mode = dy > 0 && Math.abs(dy) > Math.abs(dx) ? "drag" : "none";
+        if (mode === "drag") { sheet.setPointerCapture(e.pointerId); sheet.style.transition = "none"; }
+      }
+      if (mode !== "drag") return;
+      const dt = e.timeStamp - lastT;
+      if (dt > 0) velocity = (e.clientY - lastY) / dt; // px pro ms, für schnelles Wegwischen
+      lastY = e.clientY; lastT = e.timeStamp;
+      sheet.style.transform = `translateY(${Math.max(0, dy)}px)`;
+    });
+    const finish = (e, cancelled) => {
+      if (!tracking) return;
+      tracking = false;
+      if (mode === "drag") {
+        const dy = e.clientY - startY;
+        if (!cancelled && (dy > 80 || velocity > 0.6)) return close(); // weit oder schnell genug gezogen
+        sheet.style.transition = "transform .2s ease";
         sheet.style.transform = ""; // zurückfedern
+      } else if (mode === null && !cancelled && fromGrabber) {
+        close(); // nur den Griff angetippt
       }
     };
-    grab.addEventListener("pointerup", () => finish(false));
-    grab.addEventListener("pointercancel", () => finish(true));
-    return grab;
+    sheet.addEventListener("pointerup", (e) => finish(e, false));
+    sheet.addEventListener("pointercancel", (e) => finish(e, true));
   }
 }
 
@@ -551,9 +571,12 @@ class TasksView {
     ["Bettwäsche wechseln", 2, "wochen"], ["Kühlschrank reinigen", 1, "monate"]
   ];
 
+  static LATER_DAYS = 14; // Aufgaben, die frühestens in so vielen Tagen fällig sind, kommen in "Später fällig"
+
   constructor(repo) {
     this.repo = repo;
     this.tasks = [];
+    this.laterOpen = false; // "Später fällig" aufgeklappt?
     this.scoreBox = h("div", { class: "card score" });
     this.listBox = h("div", { class: "content", style: "padding:0" });
     this.el = h("section", { class: "content hidden" },
@@ -566,14 +589,32 @@ class TasksView {
   render() {
     const now = Date.now();
     this.renderScore(now);
-    const sorted = [...this.tasks].sort((a, b) => ScoreCalculator.ratio(b, now) - ScoreCalculator.ratio(a, now));
+    // Nach Fälligkeit sortieren: überfällig zuerst, dann die als Nächstes anstehenden
+    const sorted = [...this.tasks].sort((a, b) => ScoreCalculator.remaining(a, now) - ScoreCalculator.remaining(b, now));
     if (!sorted.length) {
       this.listBox.replaceChildren(h("div", { class: "card empty" },
         h("p", {}, "Noch keine Aufgaben angelegt."),
         h("button", { class: "btn soft", onclick: () => this.addExamples() }, "Beispiele hinzufügen")));
       return;
     }
-    this.listBox.replaceChildren(...sorted.map((t) => this.card(t, now)));
+    // Aufgaben, die noch lange nicht dran sind, wandern in einen einklappbaren Bereich
+    const limit = TasksView.LATER_DAYS * DAY;
+    const soon = sorted.filter((t) => ScoreCalculator.remaining(t, now) <= limit);
+    const later = sorted.filter((t) => ScoreCalculator.remaining(t, now) > limit);
+
+    const parts = soon.map((t) => this.card(t, now));
+    if (!soon.length) parts.push(h("div", { class: "card empty" }, `Nichts fällig in den nächsten ${TasksView.LATER_DAYS} Tagen`));
+    if (later.length) parts.push(this.laterSection(later, now));
+    this.listBox.replaceChildren(...parts);
+  }
+
+  // Einklappbarer Bereich "Später fällig" mit Anzahl; der Zustand bleibt beim Aktualisieren erhalten
+  laterSection(later, now) {
+    const toggle = h("button", { class: "later-toggle" + (this.laterOpen ? " open" : ""), "aria-expanded": String(this.laterOpen),
+      onclick: () => { this.laterOpen = !this.laterOpen; this.render(); } },
+      h("span", {}, "Später fällig", h("span", { class: "count" }, String(later.length))),
+      Icons.get("chevron", 20));
+    return h("div", { class: "later" }, toggle, ...(this.laterOpen ? later.map((t) => this.card(t, now)) : []));
   }
 
   renderScore(now) {
