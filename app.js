@@ -6,7 +6,12 @@
 //    ScoreCalculator  – Ampel- und Score-Berechnung
 //    Modal            – Dialog von unten
 //    Toast            – kurze Hinweismeldung
+//    Week             – Kalenderwoche und Wochentage fürs Menü
+//    DishCatalog      – Standardgerichte mit Zutaten
+//    ItemListField    – Eingabefeld mit entfernbaren Einträgen (Gruppen, Zutaten)
+//    MenuSync         – gleicht die Einkaufsliste mit dem Wochenmenü ab
 //    ShoppingView     – Einkaufsliste inkl. Vorschläge und Gruppen
+//    DishesView       – Gerichte, Wochenmenü, Tagesplan
 //    TasksView        – Aufgaben, Ampel, Score
 //    App              – setzt alles zusammen
 // =====================================================================
@@ -14,7 +19,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/fireba
 import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-  collection, doc, onSnapshot, addDoc, setDoc, updateDoc, deleteDoc, increment, writeBatch
+  collection, doc, onSnapshot, addDoc, setDoc, updateDoc, deleteDoc, deleteField, increment, writeBatch
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { firebaseConfig } from "./firebase-config.js";
 
@@ -50,6 +55,7 @@ class Icons {
     close: '<path d="M6 6l12 12M18 6 6 18"/>',
     edit: '<path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="m13.5 8.5 3 3"/>',
     chevron: '<path d="m6 9 6 6 6-6"/>',
+    dish: '<path d="M7 3v7M4.5 3v4.5a2.5 2.5 0 0 0 5 0V3M7 10v11"/><path d="M17.5 21V3c-2.4 1.3-3.5 4-3.5 7 0 2 1.2 3 3.5 3"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
     tag: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.2"/>'
   };
@@ -84,7 +90,7 @@ class Session {
 }
 
 // =====================================================================
-//  Repository: Datenbankzugriff. Pfad: households/{code}/{items|suggestions|groups|tasks}
+//  Repository: Datenbankzugriff. Pfad: households/{code}/{items|suggestions|groups|dishes|menu|meta|tasks}
 //  Schreibvorgänge werden nicht abgewartet, damit die App auch offline flüssig bleibt –
 //  Firestore sendet sie automatisch, sobald wieder Netz da ist.
 // =====================================================================
@@ -112,6 +118,15 @@ class Repository {
       callback(snap.docs.map((d) => ({ id: d.id, ...d.data() })), snap.metadata.fromCache);
     }, (err) => Repository.report("Lesefehler:", err));
     this.unsubscribers.push(stop);
+    return stop;
+  }
+
+  // Einzelnes Dokument beobachten: callback bekommt die Daten oder null
+  listenDoc(name, id, callback) {
+    const stop = onSnapshot(this.ref(name, id), (snap) => callback(snap.exists() ? snap.data() : null),
+      (err) => Repository.report("Lesefehler:", err));
+    this.unsubscribers.push(stop);
+    return stop;
   }
   stop() { this.unsubscribers.forEach((s) => s()); this.unsubscribers = []; }
 
@@ -138,6 +153,26 @@ class Repository {
   updateTask(id, data) { this.fire(updateDoc(this.ref("tasks", id), data)); }
   completeTask(id) { this.fire(updateDoc(this.ref("tasks", id), { lastDone: Date.now() })); }
   deleteTask(id) { this.fire(deleteDoc(this.ref("tasks", id))); }
+
+  // --- Gerichte: { name, ingredients: [Zutaten] } ---
+  addDish(data) { this.fire(addDoc(this.col("dishes"), { ...data, createdAt: Date.now() })); }
+  updateDish(id, data) { this.fire(updateDoc(this.ref("dishes", id), data)); }
+  deleteDish(id) { this.fire(deleteDoc(this.ref("dishes", id))); }
+  // Standardgerichte einmalig anlegen. Feste IDs: legen zwei iPhones gleichzeitig an, entstehen keine Doppelten.
+  seedDishes(list) {
+    const batch = writeBatch(this.db);
+    list.forEach((d) => batch.set(this.ref("dishes", d.id), { name: d.name, ingredients: d.ingredients, createdAt: Date.now() }));
+    batch.set(this.ref("meta", "seed"), { dishes: true, at: Date.now() }); // Merker: nicht erneut anlegen
+    this.fire(batch.commit());
+  }
+
+  // --- Wochenmenü: menu/{Wochenschlüssel} = { plan: { gerichtId: Wochentag 0-6 } } ---
+  setMenuDay(week, dishId, day) { this.fire(setDoc(this.ref("menu", week), { plan: { [dishId]: day } }, { merge: true })); }
+  removeFromMenu(week, dishId) { this.fire(setDoc(this.ref("menu", week), { plan: { [dishId]: deleteField() } }, { merge: true })); }
+
+  // --- Automatisch hinzugefügte Einkaufspositionen (feste ID, dadurch doppelt-sicher) ---
+  setAutoItem(id, data) { this.fire(setDoc(this.ref("items", id), data)); }
+  setItemManual(id) { this.fire(updateDoc(this.ref("items", id), { auto: false })); }
 
   // --- Gruppen (z. B. "Essentials"): { name, items: [Produktnamen] } ---
   addGroup(data) { this.fire(addDoc(this.col("groups"), { ...data, createdAt: Date.now() })); }
@@ -295,6 +330,182 @@ class Toast {
 }
 
 // =====================================================================
+//  Week: Kalenderwoche (Montag bis Sonntag, ISO-Zählung) fürs Wochenmenü
+// =====================================================================
+class Week {
+  static DAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+
+  // key: z. B. "2026-W49" (Name des Menü-Dokuments), days: die 7 Datumswerte, today: Index von heute (0 = Montag)
+  static current(now = new Date()) {
+    const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7));
+    const thursday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 3); // Donnerstag bestimmt das Jahr
+    const number = Math.floor(Math.round((thursday - new Date(thursday.getFullYear(), 0, 1)) / DAY) / 7) + 1;
+    const days = Array.from({ length: 7 }, (_, i) => new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i));
+    const fmt = (d) => `${d.getDate()}.${d.getMonth() + 1}.`;
+    return {
+      key: `${thursday.getFullYear()}-W${String(number).padStart(2, "0")}`,
+      number, days, today: (now.getDay() + 6) % 7,
+      label: `KW ${number} · ${fmt(days[0])} – ${fmt(days[6])}`
+    };
+  }
+}
+
+// =====================================================================
+//  DishCatalog: Standardgerichte mit Zutaten (nur Namen, keine Mengen)
+//  Werden beim ersten Öffnen des Reiters einmalig in die Datenbank geschrieben
+//  und lassen sich danach wie eigene Gerichte bearbeiten oder löschen.
+// =====================================================================
+class DishCatalog {
+  // Format: [Name, "Zutat, Zutat, …"]
+  static DEFAULTS = [
+    ["Spaghetti Bolognese", "Spaghetti, Hackfleisch, Zwiebeln, Knoblauch, Passierte Tomaten, Tomatenmark, Karotten, Parmesan"],
+    ["Spaghetti Carbonara", "Spaghetti, Speckwürfel, Eier, Parmesan, Sahne"],
+    ["Spaghetti mit Tomatensauce", "Spaghetti, Passierte Tomaten, Zwiebeln, Knoblauch, Basilikum, Parmesan"],
+    ["Lasagne", "Lasagneplatten, Hackfleisch, Passierte Tomaten, Zwiebeln, Knoblauch, Milch, Butter, Mehl, Geriebener Käse"],
+    ["Nudelauflauf mit Schinken", "Nudeln, Kochschinken, Brokkoli, Sahne, Geriebener Käse"],
+    ["Tortellini in Sahnesauce", "Tortellini, Sahne, Kochschinken, Parmesan"],
+    ["Gnocchi mit Tomatensauce", "Gnocchi, Passierte Tomaten, Zwiebeln, Mozzarella, Basilikum"],
+    ["Käsespätzle", "Spätzle, Geriebener Käse, Zwiebeln, Butter, Röstzwiebeln"],
+    ["Chili con Carne", "Hackfleisch, Kidneybohnen, Mais, Zwiebeln, Paprika, Passierte Tomaten, Tomatenmark, Knoblauch, Reis"],
+    ["Tacos", "Taco-Schalen, Hackfleisch, Mais, Kidneybohnen, Tomaten, Salat, Geriebener Käse, Saure Sahne, Taco-Gewürz"],
+    ["Wraps mit Hähnchen", "Tortillas, Hähnchenbrust, Salat, Tomaten, Paprika, Gurke, Frischkäse"],
+    ["Burger", "Burgerbrötchen, Hackfleisch, Cheddar, Salat, Tomaten, Gewürzgurken, Zwiebeln, Ketchup"],
+    ["Pizza selbstgemacht", "Pizzateig, Passierte Tomaten, Mozzarella, Salami, Champignons, Paprika"],
+    ["Flammkuchen", "Flammkuchenteig, Crème fraîche, Speckwürfel, Zwiebeln, Lauchzwiebeln"],
+    ["Quiche Lorraine", "Mürbeteig, Speckwürfel, Eier, Sahne, Geriebener Käse, Lauch"],
+    ["Schnitzel mit Pommes", "Schnitzel, Eier, Paniermehl, Mehl, Pommes, Zitrone"],
+    ["Currywurst mit Pommes", "Bratwurst, Ketchup, Currypulver, Pommes"],
+    ["Bratwurst mit Kartoffelpüree", "Bratwurst, Kartoffeln, Milch, Butter, Sauerkraut"],
+    ["Frikadellen mit Kartoffeln", "Hackfleisch, Brötchen, Eier, Zwiebeln, Kartoffeln, Karotten"],
+    ["Königsberger Klopse", "Hackfleisch, Brötchen, Eier, Zwiebeln, Kapern, Kartoffeln, Sahne, Mehl"],
+    ["Rinderrouladen mit Rotkohl", "Rinderrouladen, Senf, Speckwürfel, Gewürzgurken, Zwiebeln, Rotkohl, Kartoffelklöße, Rinderbrühe"],
+    ["Gulasch mit Nudeln", "Rindergulasch, Zwiebeln, Paprika, Tomatenmark, Rinderbrühe, Nudeln"],
+    ["Schweinebraten mit Knödeln", "Schweinebraten, Zwiebeln, Karotten, Kartoffelklöße, Sauerkraut"],
+    ["Hähnchenschenkel aus dem Ofen", "Hähnchenschenkel, Kartoffeln, Zwiebeln, Knoblauch, Paprika"],
+    ["Putengeschnetzeltes mit Reis", "Putengeschnetzeltes, Reis, Champignons, Sahne, Zwiebeln, Paprika"],
+    ["Hähnchen-Curry mit Reis", "Hähnchenbrust, Reis, Kokosmilch, Currypaste, Paprika, Zwiebeln, Knoblauch"],
+    ["Gemüse-Curry mit Reis", "Reis, Kokosmilch, Currypaste, Kichererbsen, Paprika, Zucchini, Zwiebeln, Spinat"],
+    ["Hackfleischpfanne mit Reis", "Hackfleisch, Reis, Paprika, Zucchini, Zwiebeln, Tomatenmark"],
+    ["Gebratene Nudeln mit Gemüse", "Nudeln, Eier, Karotten, Paprika, Lauchzwiebeln, Sojasoße"],
+    ["Risotto mit Champignons", "Risottoreis, Champignons, Zwiebeln, Gemüsebrühe, Parmesan, Butter"],
+    ["Lachs mit Reis und Brokkoli", "Lachsfilet, Reis, Brokkoli, Zitrone, Butter"],
+    ["Backfisch mit Kartoffelsalat", "Seelachsfilet, Mehl, Eier, Paniermehl, Kartoffeln, Gewürzgurken, Zwiebeln, Gemüsebrühe"],
+    ["Fischstäbchen mit Kartoffelpüree", "Fischstäbchen, Kartoffeln, Milch, Butter, Spinat"],
+    ["Kartoffelauflauf", "Kartoffeln, Sahne, Milch, Knoblauch, Geriebener Käse, Butter"],
+    ["Ofengemüse mit Feta", "Kartoffeln, Karotten, Zucchini, Paprika, Feta, Knoblauch"],
+    ["Bratkartoffeln mit Spiegelei", "Kartoffeln, Eier, Speckwürfel, Zwiebeln"],
+    ["Reibekuchen mit Apfelmus", "Kartoffeln, Eier, Zwiebeln, Mehl, Apfelmus"],
+    ["Pellkartoffeln mit Quark", "Kartoffeln, Quark, Schnittlauch, Zwiebeln"],
+    ["Kartoffelsalat mit Würstchen", "Kartoffeln, Würstchen, Gewürzgurken, Zwiebeln, Gemüsebrühe, Essig, Senf"],
+    ["Kartoffelsuppe", "Kartoffeln, Karotten, Suppengrün, Zwiebeln, Würstchen, Gemüsebrühe"],
+    ["Gemüsesuppe", "Suppengrün, Kartoffeln, Zucchini, Zwiebeln, Gemüsebrühe, Tomaten"],
+    ["Linseneintopf", "Linsen, Suppengrün, Kartoffeln, Zwiebeln, Würstchen, Essig"],
+    ["Erbsensuppe", "Erbsen, Kartoffeln, Karotten, Zwiebeln, Würstchen, Gemüsebrühe"],
+    ["Hühnersuppe", "Suppenhuhn, Suppengrün, Nudeln, Zwiebeln"],
+    ["Tomatensuppe", "Passierte Tomaten, Zwiebeln, Knoblauch, Sahne, Gemüsebrühe, Brot"],
+    ["Kürbissuppe", "Hokkaido-Kürbis, Zwiebeln, Kartoffeln, Kokosmilch, Gemüsebrühe, Ingwer"],
+    ["Pfannkuchen", "Mehl, Eier, Milch, Zucker, Butter"],
+    ["Kaiserschmarrn", "Mehl, Eier, Milch, Zucker, Rosinen, Butter, Puderzucker"],
+    ["Milchreis mit Zimt und Zucker", "Milchreis, Milch, Zucker, Zimt, Butter"],
+    ["Griechischer Salat mit Fladenbrot", "Gurke, Tomaten, Paprika, Feta, Oliven, Zwiebeln, Fladenbrot"],
+    ["Rührei mit Brot", "Eier, Brot, Butter, Schnittlauch, Tomaten"],
+    ["Abendbrot", "Brot, Aufschnitt, Käse, Frischkäse, Gurke, Tomaten, Butter"]
+  ];
+
+  // Name -> einfache ID ohne Sonderzeichen ("Käsespätzle" -> "kaesespaetzle")
+  static slug(name) {
+    return name.toLowerCase().replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue").replace(/ß/g, "ss")
+      .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  }
+
+  // Alle Standardgerichte als { id, name, ingredients }
+  static all() {
+    return DishCatalog.DEFAULTS.map(([name, ingredients]) => ({
+      id: "std-" + DishCatalog.slug(name),
+      name,
+      ingredients: ingredients.split(",").map((z) => z.trim())
+    }));
+  }
+}
+
+// =====================================================================
+//  ItemListField: Eingabefeld mit entfernbaren Einträgen (Chips).
+//  Wird für die Produkte einer Gruppe und die Zutaten eines Gerichts genutzt.
+// =====================================================================
+class ItemListField {
+  // normalize(text) liefert den schön geschriebenen Namen (oder "" bei leerer Eingabe)
+  constructor(items, placeholder, normalize) {
+    this.items = [...items]; // Arbeitskopie, wird erst beim Speichern übernommen
+    this.normalize = normalize;
+    this.chips = h("div", { class: "chips" });
+    this.input = h("input", { type: "text", placeholder, autocomplete: "off", autocapitalize: "sentences", enterkeyhint: "done" });
+    this.el = h("div", { class: "item-list-field" }, this.chips,
+      h("form", { class: "inline-add", onsubmit: (e) => { e.preventDefault(); this.add(); } },
+        this.input, h("button", { class: "btn soft", type: "submit", "aria-label": "Hinzufügen" }, Icons.get("plus", 20))));
+    this.render();
+  }
+
+  // Einträge anzeigen; Tippen entfernt den Eintrag
+  render() {
+    this.chips.replaceChildren(...this.items.map((n, i) =>
+      h("button", { class: "chip removable", onclick: () => { this.items.splice(i, 1); this.render(); } }, n, Icons.get("close", 14))));
+  }
+
+  // Eingabe übernehmen (ohne Doppelte). refocus = false beim Speichern, damit die Tastatur nicht aufgeht.
+  add(refocus = true) {
+    const name = this.normalize(this.input.value);
+    if (!name) return;
+    const key = Repository.suggestionKey(name);
+    if (!this.items.some((n) => Repository.suggestionKey(n) === key)) this.items.push(name);
+    this.input.value = "";
+    this.render();
+    if (refocus) this.input.focus();
+  }
+}
+
+// =====================================================================
+//  MenuSync: gleicht die Einkaufsliste mit dem Wochenmenü ab
+//  - Fehlende Zutaten werden als "automatische" Einträge ergänzt (auto = true).
+//  - Steht eine Zutat schon unabhängig auf der Liste, wird nichts doppelt angelegt.
+//  - Nicht mehr benötigte automatische Einträge werden entfernt. Selbst hinzugefügte,
+//    bearbeitete oder schon abgehakte Einträge bleiben immer stehen.
+//  Automatische Einträge haben eine feste ID (auto-{Woche}-{Zutat}), dadurch entstehen auch
+//  dann keine Doppelten, wenn zwei iPhones gleichzeitig abgleichen.
+// =====================================================================
+class MenuSync {
+  constructor(repo) { this.repo = repo; }
+
+  static autoPrefix(week) { return `auto-${week}-`; }
+
+  // Zutaten aller Gerichte im Menü: Schlüssel -> Anzeigename
+  static needed(plan, dishes) {
+    const needed = new Map();
+    dishes.filter((d) => d.id in plan).forEach((d) =>
+      (d.ingredients || []).forEach((name) => {
+        const key = Repository.suggestionKey(name);
+        if (key && !needed.has(key)) needed.set(key, name);
+      }));
+    return needed;
+  }
+
+  reconcile(week, plan, dishes, items) {
+    const needed = MenuSync.needed(plan, dishes);
+    const prefix = MenuSync.autoPrefix(week);
+
+    // 1) Fehlende Zutaten ergänzen
+    needed.forEach((name, key) => {
+      if (items.some((i) => i.id === prefix + key)) return;                                       // schon da (offen oder abgehakt)
+      if (items.some((i) => !i.done && Repository.suggestionKey(i.name) === key)) return;         // steht unabhängig auf der Liste
+      this.repo.setAutoItem(prefix + key, { name, done: false, auto: true, week, createdAt: Date.now() });
+    });
+
+    // 2) Nicht mehr benötigte, noch offene automatische Einträge entfernen
+    items.filter((i) => i.auto === true && !i.done && i.id.startsWith(prefix) && !needed.has(i.id.slice(prefix.length)))
+      .forEach((i) => this.repo.deleteItem(i.id));
+  }
+}
+
+// =====================================================================
 //  ShoppingView: Einkaufsliste mit lernenden Vorschlägen und Gruppen
 // =====================================================================
 class ShoppingView {
@@ -367,16 +578,25 @@ class ShoppingView {
   // Fügt einen Artikel hinzu, sofern er nicht schon offen auf der Liste steht.
   // Rückgabe: true = wirklich hinzugefügt
   addItemByName(text) {
-    let name = text.trim();
+    const name = this.normalizeName(text);
     if (!name) return false;
     const key = Repository.suggestionKey(name);
-    const known = this.suggestions.find((s) => s.id === key);
-    if (known) name = known.name; // gelernte Schreibweise verwenden
-    else name = name.charAt(0).toUpperCase() + name.slice(1);
-    const open = this.items.some((i) => !i.done && Repository.suggestionKey(i.name) === key);
-    if (open) return false;
+    const existing = this.items.find((i) => !i.done && Repository.suggestionKey(i.name) === key);
+    if (existing) {
+      // Bewusst selbst hinzugefügt: bleibt künftig unabhängig vom Gericht auf der Liste
+      if (existing.auto) this.repo.setItemManual(existing.id);
+      return false;
+    }
     this.repo.addItem(name);
     return true;
+  }
+
+  // Schreibweise vereinheitlichen: gelernte Schreibweise verwenden, sonst erster Buchstabe groß ("" bei leerer Eingabe)
+  normalizeName(text) {
+    const name = text.trim();
+    if (!name) return "";
+    const known = this.suggestions.find((s) => s.id === Repository.suggestionKey(name));
+    return known ? known.name : name.charAt(0).toUpperCase() + name.slice(1);
   }
 
   // Eingabe aus dem Textfeld oder einem Vorschlag übernehmen.
@@ -425,35 +645,15 @@ class ShoppingView {
 
   // Dialog zum Anlegen (group = undefined) oder Bearbeiten einer Gruppe
   openGroupEditor(group) {
-    const items = [...(group?.items ?? [])]; // Arbeitskopie, wird erst beim Speichern übernommen
     const name = h("input", { type: "text", placeholder: "z. B. Essentials", value: group?.name ?? "", autocomplete: "off", autocapitalize: "sentences" });
-    const entry = h("input", { type: "text", placeholder: "Produkt hinzufügen", autocomplete: "off", autocapitalize: "sentences", enterkeyhint: "done" });
-    const list = h("div", { class: "chips" });
-
-    // Produkte der Gruppe anzeigen; Tippen entfernt das Produkt
-    const renderList = () => list.replaceChildren(...items.map((n, i) =>
-      h("button", { class: "chip removable", onclick: () => { items.splice(i, 1); renderList(); } }, n, Icons.get("close", 14))));
-    renderList();
-
-    // Eingabe in die Produktliste übernehmen (ohne Doppelte, mit gelernter Schreibweise)
-    const addEntry = (refocus = true) => {
-      let n = entry.value.trim();
-      if (!n) return;
-      const key = Repository.suggestionKey(n);
-      const known = this.suggestions.find((s) => s.id === key);
-      n = known ? known.name : n.charAt(0).toUpperCase() + n.slice(1);
-      if (!items.some((x) => Repository.suggestionKey(x) === key)) items.push(n);
-      entry.value = "";
-      renderList();
-      if (refocus) entry.focus();
-    };
+    const products = new ItemListField(group?.items ?? [], "Produkt hinzufügen", (t) => this.normalizeName(t));
 
     const save = () => {
-      addEntry(false); // noch nicht bestätigte Eingabe nicht verlieren
+      products.add(false); // noch nicht bestätigte Eingabe nicht verlieren
       const n = name.value.trim();
       if (!n) return name.focus();
-      if (!items.length) return entry.focus();
-      const data = { name: n, items };
+      if (!products.items.length) return products.input.focus();
+      const data = { name: n, items: products.items };
       group ? this.repo.updateGroup(group.id, data) : this.repo.addGroup(data);
       Modal.close();
     };
@@ -461,9 +661,7 @@ class ShoppingView {
     Modal.open(
       h("h3", {}, group ? "Gruppe bearbeiten" : "Neue Gruppe"),
       h("div", { class: "field" }, h("label", {}, "Name"), name),
-      h("div", { class: "field" }, h("label", {}, "Produkte"), list,
-        h("form", { class: "inline-add", onsubmit: (e) => { e.preventDefault(); addEntry(); } },
-          entry, h("button", { class: "btn soft", type: "submit", "aria-label": "Produkt hinzufügen" }, Icons.get("plus", 20)))),
+      h("div", { class: "field" }, h("label", {}, "Produkte"), products.el),
       h("button", { class: "btn primary block", onclick: save }, "Speichern"),
       group && h("button", { class: "btn danger block", onclick: () => {
         if (confirm(`Gruppe „${group.name}“ wirklich löschen?`)) { this.repo.deleteGroup(group.id); Modal.close(); }
@@ -508,7 +706,9 @@ class ShoppingView {
     return h("div", { class: "item" + (item.done ? " done" : "") },
       h("button", { class: "check", onclick: () => this.repo.setItemDone(item.id, !item.done) }, item.done ? Icons.get("check", 15) : null),
       h("button", { class: "label", onclick: () => this.repo.setItemDone(item.id, !item.done) },
-        item.name, this.groupKeys.has(Repository.suggestionKey(item.name)) ? Icons.get("tag", 14) : null),
+        item.name,
+        item.auto ? Icons.get("dish", 14) : null,   // kommt aus dem Wochenmenü
+        this.groupKeys.has(Repository.suggestionKey(item.name)) ? Icons.get("tag", 14) : null),
       h("button", { class: "del", "aria-label": "Bearbeiten", onclick: () => this.openEditor(item) }, Icons.get("edit", 18)),
       h("button", { class: "del", "aria-label": "Löschen", onclick: () => this.repo.deleteItem(item.id) }, Icons.get("close", 18)));
   }
@@ -533,7 +733,10 @@ class ShoppingView {
       let name = input.value.trim();
       if (name) {
         name = name.charAt(0).toUpperCase() + name.slice(1);
-        if (name !== item.name) this.repo.renameItem(item.id, name);
+        if (name !== item.name) {
+          this.repo.renameItem(item.id, name);
+          if (item.auto) this.repo.setItemManual(item.id); // selbst bearbeitet: bleibt unabhängig vom Gericht
+        }
       } else {
         name = item.name; // leere Eingabe ändert den Namen nicht
       }
@@ -559,6 +762,204 @@ class ShoppingView {
       if (!selected.has(g.id)) items = items.filter((n) => key(n) !== key(newName));
       if (items.join("\n") !== g.items.join("\n")) this.repo.updateGroup(g.id, { items });
     });
+  }
+}
+
+// =====================================================================
+//  DishesView: Gerichte, Wochenmenü mit Tagesplan, Abgleich mit der Einkaufsliste
+//  Daten: dishes/{id} = { name, ingredients }, menu/{Woche} = { plan: { gerichtId: Tag } }
+// =====================================================================
+class DishesView {
+  constructor(repo, shopping) {
+    this.repo = repo;
+    this.shopping = shopping;          // für den Abgleich mit der Einkaufsliste
+    this.sync = new MenuSync(repo);
+    this.dishes = [];
+    this.meta = [];                    // Merker-Dokumente (z. B. "Standardgerichte schon angelegt")
+    this.loaded = { dishes: false, meta: false };
+    this.seeded = false;
+    this.query = "";
+    this.week = Week.current();
+    this.plan = {};                    // gerichtId -> Wochentag (0 = Montag)
+    this.stopMenu = null;
+
+    this.search = h("input", { type: "text", placeholder: "Gericht suchen oder neu anlegen", autocomplete: "off", enterkeyhint: "search" });
+    this.search.addEventListener("input", () => { this.query = this.search.value.trim().toLowerCase(); this.renderList(); });
+    this.planBox = h("div", { class: "card plan" });
+    this.listBox = h("div", { class: "card dish-list" });
+    this.el = h("section", { class: "content dishes hidden" },
+      h("form", { class: "add-row", onsubmit: (e) => { e.preventDefault(); this.search.blur(); } },
+        this.search,
+        h("button", { class: "btn primary add-btn", type: "button", "aria-label": "Neues Gericht",
+          onclick: () => this.openDishEditor(null, this.search.value.trim()) }, Icons.get("plus", 22))),
+      this.planBox, this.listBox);
+
+    this.render();
+    repo.listen("dishes", (list, fromCache) => {
+      this.dishes = list.sort((a, b) => a.name.localeCompare(b.name, "de"));
+      if (!fromCache) this.loaded.dishes = true;
+      this.render();
+      this.trySeed();
+    });
+    repo.listen("meta", (list, fromCache) => {
+      this.meta = list;
+      if (!fromCache) this.loaded.meta = true;
+      this.trySeed();
+    });
+    this.subscribeMenu();
+  }
+
+  // Beim allerersten Öffnen die Standardgerichte anlegen (nur einmal pro Haushalt, erst wenn der Server geantwortet hat)
+  trySeed() {
+    if (this.seeded || !this.loaded.dishes || !this.loaded.meta) return;
+    if (this.dishes.length || this.meta.some((m) => m.id === "seed")) return;
+    this.seeded = true;
+    this.repo.seedDishes(DishCatalog.all());
+  }
+
+  // Menü der aktuellen Kalenderwoche beobachten
+  subscribeMenu() {
+    this.stopMenu?.();
+    this.week = Week.current();
+    this.stopMenu = this.repo.listenDoc("menu", this.week.key, (data) => {
+      this.plan = data?.plan ?? {};
+      this.render();
+    });
+  }
+  // Bei Wochenwechsel automatisch auf das neue (leere) Wochenmenü umschalten
+  checkWeek() { if (Week.current().key !== this.week.key) this.subscribeMenu(); }
+
+  render() { this.renderPlan(); this.renderList(); }
+
+  // ----- Wochenmenü: Tag für Tag -----
+  renderPlan() {
+    const w = this.week;
+    const rows = w.days.map((date, i) => {
+      const inDay = this.dishes.filter((d) => this.plan[d.id] === i);
+      return h("div", { class: "plan-day" + (i === w.today ? " today" : "") },
+        h("div", { class: "plan-label" }, h("strong", {}, Week.DAYS[i]), h("small", {}, `${date.getDate()}.${date.getMonth() + 1}.`)),
+        h("div", { class: "plan-dishes" }, ...(inDay.length
+          ? inDay.map((d) => h("button", { class: "chip dish-chip", onclick: () => this.openDayPicker(d) }, d.name))
+          : [h("span", { class: "plan-empty" }, "–")])));
+    });
+    const hasPlan = Object.keys(this.plan).length > 0;
+    this.planBox.replaceChildren(
+      h("div", { class: "plan-head" }, h("h2", {}, "Wochenmenü"), h("span", {}, w.label)),
+      ...(hasPlan ? rows : [h("p", { class: "hint plan-hint" }, "Hake unten Gerichte an. Sie werden auf die Tage verteilt, und die Zutaten landen auf der Einkaufsliste.")]));
+  }
+
+  // Nächster passender Tag: ab heute der Tag mit den wenigsten Gerichten (bei Gleichstand der frühere)
+  pickDay() {
+    const counts = Array(7).fill(0);
+    Object.values(this.plan).forEach((d) => { if (d in counts) counts[d] += 1; });
+    let best = this.week.today;
+    for (let d = this.week.today; d < 7; d++) if (counts[d] < counts[best]) best = d;
+    return best;
+  }
+
+  // Tag eines Gerichts ändern oder entfernen
+  openDayPicker(dish) {
+    const current = this.plan[dish.id];
+    const buttons = this.week.days.map((date, i) =>
+      h("button", { class: "day-btn" + (i === current ? " on" : "") + (i === this.week.today ? " today" : ""), onclick: () => this.setDay(dish, i) },
+        h("strong", {}, Week.DAYS[i]), h("small", {}, String(date.getDate()))));
+    Modal.open(
+      h("h3", {}, dish.name),
+      h("p", { class: "hint" }, "An welchem Tag soll gekocht werden?"),
+      h("div", { class: "day-grid" }, ...buttons),
+      h("button", { class: "btn danger block", onclick: () => { Modal.close(); this.toggle(dish); } }, "Aus dem Menü nehmen"));
+  }
+  setDay(dish, day) {
+    this.plan[dish.id] = day;
+    this.repo.setMenuDay(this.week.key, dish.id, day);
+    Modal.close();
+    this.render();
+  }
+
+  // ----- Gerichteliste -----
+  renderList() {
+    if (!this.loaded.dishes && !this.dishes.length) {
+      this.listBox.replaceChildren(h("div", { class: "empty" }, "Gerichte werden geladen …"));
+      return;
+    }
+    const q = this.query;
+    const shown = this.dishes.filter((d) => !q || d.name.toLowerCase().includes(q)
+      || (d.ingredients || []).some((n) => n.toLowerCase().includes(q)));
+    this.listBox.replaceChildren(...(shown.length ? shown.map((d) => this.dishRow(d))
+      : [h("div", { class: "empty" }, q ? "Kein Gericht gefunden. Mit + kannst du es neu anlegen." : "Noch keine Gerichte angelegt.")]));
+  }
+
+  dishRow(dish) {
+    const on = dish.id in this.plan;
+    return h("div", { class: "dish" + (on ? " on" : "") },
+      h("button", { class: "check", "aria-label": on ? "Aus dem Menü nehmen" : "Ins Menü aufnehmen", onclick: () => this.toggle(dish) },
+        on ? Icons.get("check", 15) : null),
+      h("button", { class: "dish-main", onclick: () => this.toggle(dish) },
+        h("span", { class: "dish-name" }, dish.name),
+        h("span", { class: "dish-ing" }, (dish.ingredients || []).join(", "))),
+      h("button", { class: "del", "aria-label": "Bearbeiten", onclick: () => this.openDishEditor(dish) }, Icons.get("edit", 18)));
+  }
+
+  // ----- Menü ändern und Einkaufsliste abgleichen -----
+  toggle(dish) {
+    if (dish.id in this.plan) {
+      delete this.plan[dish.id];
+      this.repo.removeFromMenu(this.week.key, dish.id);
+    } else {
+      const day = this.pickDay();
+      this.plan[dish.id] = day;
+      this.repo.setMenuDay(this.week.key, dish.id, day);
+    }
+    this.render();
+    this.syncShopping();
+  }
+
+  // Einkaufsliste mit dem Menü abgleichen (erst wenn die Liste vom Server geladen ist)
+  syncShopping(dishes = this.dishes, plan = this.plan) {
+    const week = this.week.key;
+    this.shopping.whenLoaded(() => this.sync.reconcile(week, plan, dishes, this.shopping.items));
+  }
+
+  // ----- Gericht anlegen / bearbeiten -----
+  openDishEditor(dish, presetName = "") {
+    const name = h("input", { type: "text", placeholder: "z. B. Lieblings-Eintopf", value: dish?.name ?? presetName, autocomplete: "off", autocapitalize: "sentences" });
+    const ingredients = new ItemListField(dish?.ingredients ?? [], "Zutat hinzufügen", (t) => this.shopping.normalizeName(t));
+
+    const save = () => {
+      ingredients.add(false); // noch nicht bestätigte Eingabe nicht verlieren
+      const n = name.value.trim();
+      if (!n) return name.focus();
+      if (!ingredients.items.length) return ingredients.input.focus();
+      const data = { name: n, ingredients: ingredients.items };
+      if (dish) {
+        this.repo.updateDish(dish.id, data);
+        // Ist das Gericht im Menü, die Einkaufsliste mit den geänderten Zutaten abgleichen
+        if (dish.id in this.plan) this.syncShopping(this.dishes.map((d) => (d.id === dish.id ? { ...d, ...data } : d)));
+      } else {
+        this.repo.addDish(data);
+      }
+      Modal.close();
+    };
+
+    const remove = () => {
+      if (!confirm(`Gericht „${dish.name}“ wirklich löschen?`)) return;
+      this.repo.deleteDish(dish.id);
+      if (dish.id in this.plan) {
+        const plan = { ...this.plan };
+        delete plan[dish.id];
+        this.plan = plan;
+        this.repo.removeFromMenu(this.week.key, dish.id);
+        this.syncShopping(this.dishes.filter((d) => d.id !== dish.id), plan);
+      }
+      Modal.close();
+    };
+
+    Modal.open(
+      h("h3", {}, dish ? "Gericht bearbeiten" : "Neues Gericht"),
+      h("div", { class: "field" }, h("label", {}, "Name"), name),
+      h("div", { class: "field" }, h("label", {}, "Zutaten"), ingredients.el),
+      h("button", { class: "btn primary block", onclick: save }, "Speichern"),
+      dish && h("button", { class: "btn danger block", onclick: remove }, "Löschen"));
   }
 }
 
@@ -763,7 +1164,9 @@ class App {
   showMain(code) {
     this.repo = new Repository(this.db, code);
     this.shopping = new ShoppingView(this.repo);
+    this.dishes = new DishesView(this.repo, this.shopping);
     this.tasks = new TasksView(this.repo);
+    this.views = { shopping: this.shopping, dishes: this.dishes, tasks: this.tasks };
 
     this.title = h("h1", {}, "Haushalt");
     this.sub = h("div", { class: "sub" });
@@ -771,22 +1174,23 @@ class App {
       h("button", { class: "icon-btn", onclick: () => this.openSettings(code) }, Icons.get("settings", 22)));
 
     this.tabButtons = {
-      tasks: h("button", { class: "tab", onclick: () => this.select("tasks") }, Icons.get("tasks", 24), "Haushalt"),
-      shopping: h("button", { class: "tab", onclick: () => this.select("shopping") }, Icons.get("cart", 24), "Einkauf")
+      shopping: h("button", { class: "tab", onclick: () => this.select("shopping") }, Icons.get("cart", 24), "Einkauf"),
+      dishes: h("button", { class: "tab", onclick: () => this.select("dishes") }, Icons.get("dish", 24), "Gerichte"),
+      tasks: h("button", { class: "tab", onclick: () => this.select("tasks") }, Icons.get("tasks", 24), "Haushalt")
     };
-    const tabbar = h("nav", { class: "tabbar" }, this.tabButtons.shopping, this.tabButtons.tasks);
+    const tabbar = h("nav", { class: "tabbar" }, this.tabButtons.shopping, this.tabButtons.dishes, this.tabButtons.tasks);
     this.offline = h("div", { class: "status hidden" }, "Offline");
 
     // Rotes Fehlerbanner (zeigt z. B. "permission-denied", wenn die Firestore-Regeln fehlen)
     this.errorBox = h("div", { class: "error-banner hidden", onclick: () => this.errorBox.classList.add("hidden") });
     Repository.onError = (text) => { this.errorBox.textContent = text; this.errorBox.classList.remove("hidden"); };
 
-    this.root.replaceChildren(this.offline, this.errorBox, header, this.tasks.el, this.shopping.el, tabbar);
+    this.root.replaceChildren(this.offline, this.errorBox, header, this.tasks.el, this.dishes.el, this.shopping.el, tabbar);
     this.select("shopping"); // App startet immer mit der Einkaufsliste
 
     // Ampel regelmäßig aktualisieren (Zeit vergeht auch ohne Änderungen)
-    setInterval(() => this.tasks.render(), 60000);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) this.tasks.render(); });
+    setInterval(() => { this.tasks.render(); this.dishes.checkWeek(); }, 60000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) { this.tasks.render(); this.dishes.checkWeek(); } });
     const updateOnline = () => this.offline.classList.toggle("hidden", navigator.onLine);
     window.addEventListener("online", updateOnline);
     window.addEventListener("offline", updateOnline);
@@ -794,10 +1198,9 @@ class App {
   }
 
   select(tab) {
-    this.tasks.el.classList.toggle("hidden", tab !== "tasks");
-    this.shopping.el.classList.toggle("hidden", tab !== "shopping");
+    Object.entries(this.views).forEach(([k, v]) => v.el.classList.toggle("hidden", k !== tab));
     Object.entries(this.tabButtons).forEach(([k, b]) => b.classList.toggle("active", k === tab));
-    this.title.textContent = tab === "tasks" ? "Haushalt" : "Einkaufsliste";
+    this.title.textContent = { shopping: "Einkaufsliste", dishes: "Gerichte", tasks: "Haushalt" }[tab];
     this.sub.textContent = ""; // kein Untertitel
   }
 

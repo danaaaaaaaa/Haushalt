@@ -214,3 +214,39 @@ input, select { font: inherit; font-size: 16px; color: var(--text); }
 .later-toggle .count { margin-left: 10px; padding: 1px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 700; }
 .later-toggle .icon { color: var(--muted); transition: transform .2s; }
 .later-toggle.open .icon { transform: rotate(180deg); }
+
+/* ===== Gerichte & Wochenmenü ===== */
+.dishes { gap: 10px; padding-top: 10px; }
+.dishes .add-row input { padding: 12px 16px; border-radius: 16px; }
+.dishes .add-btn { width: 48px; border-radius: 16px; }
+.plan { padding: 14px 16px 10px; border-radius: 22px; }
+.plan-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 6px; }
+.plan-head h2 { margin: 0; font-size: 19px; letter-spacing: -0.3px; }
+.plan-head span { color: var(--muted); font-size: 13px; font-weight: 600; }
+.plan-hint { margin: 4px 0 4px; }
+.plan-day { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); }
+.plan-day:first-of-type { border-top: 0; }
+.plan-label { width: 76px; flex: none; display: flex; align-items: baseline; gap: 6px; }
+.plan-label strong { width: 22px; font-size: 15px; }
+.plan-label small { color: var(--muted); font-size: 11px; }
+.plan-day.today .plan-label strong { color: var(--accent); }
+.plan-day.today .plan-label small { color: var(--accent); }
+.plan-dishes { flex: 1; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
+.plan-empty { color: var(--muted); opacity: .6; }
+.chip.dish-chip { background: var(--accent-soft); font-weight: 650; text-align: left; }
+.dishes .card.dish-list { padding: 4px 14px; border-radius: 22px; }
+.dish { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.dish:last-child { border-bottom: 0; }
+.dish .check { width: 22px; height: 22px; }
+.dish.on .check { background: var(--accent); border-color: var(--accent); opacity: 1; }
+.dish-main { flex: 1; min-width: 0; text-align: left; display: flex; flex-direction: column; gap: 1px; }
+.dish-name { font-size: 16px; font-weight: 600; }
+.dish.on .dish-name { color: var(--accent); }
+.dish-ing { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.day-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; }
+.day-btn { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 10px 0; border-radius: 14px; background: var(--field); }
+.day-btn small { color: var(--muted); font-size: 12px; }
+.day-btn.today strong { color: var(--accent); }
+.day-btn.on { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; }
+.day-btn.on strong, .day-btn.on small { color: #fff; }
+.item-list-field { display: flex; flex-direction: column; gap: 10px; }
