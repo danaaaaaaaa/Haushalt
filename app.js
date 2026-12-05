@@ -6,12 +6,13 @@
 //    ScoreCalculator  – Ampel- und Score-Berechnung
 //    Modal            – Dialog von unten
 //    Toast            – kurze Hinweismeldung
-//    Week             – Kalenderwoche und Wochentage fürs Menü
+//    Week             – Kalenderwoche, Tage ab heute fürs Menü
 //    DishCatalog      – Standardgerichte mit Zutaten
 //    ItemListField    – Eingabefeld mit entfernbaren Einträgen (Gruppen, Zutaten)
-//    MenuSync         – gleicht die Einkaufsliste mit dem Wochenmenü ab
+//    MenuSync         – gleicht die Einkaufsliste mit dem Menü ab
 //    ShoppingView     – Einkaufsliste inkl. Vorschläge und Gruppen
-//    DishesView       – Gerichte, Wochenmenü, Tagesplan
+//    DragSort         – Zeilen per Ziehen umsortieren
+//    DishesView       – Gerichte, Abstimmung, Menü, Vorschläge
 //    TasksView        – Aufgaben, Ampel, Score
 //    App              – setzt alles zusammen
 // =====================================================================
@@ -56,6 +57,8 @@ class Icons {
     edit: '<path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="m13.5 8.5 3 3"/>',
     chevron: '<path d="m6 9 6 6 6-6"/>',
     dish: '<path d="M7 3v7M4.5 3v4.5a2.5 2.5 0 0 0 5 0V3M7 10v11"/><path d="M17.5 21V3c-2.4 1.3-3.5 4-3.5 7 0 2 1.2 3 3.5 3"/>',
+    grip: '<path d="M9 6h.01M9 12h.01M9 18h.01M15 6h.01M15 12h.01M15 18h.01" stroke-width="3.2"/>',
+    refresh: '<path d="M20 11a8 8 0 0 0-14.3-4M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4M20 20v-4h-4"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
     tag: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.2"/>'
   };
@@ -76,6 +79,13 @@ class Session {
   static get() { return localStorage.getItem(Session.KEY); }
   static set(code) { localStorage.setItem(Session.KEY, code); }
   static clear() { localStorage.removeItem(Session.KEY); }
+
+  // Kennung dieses Geräts/dieser Person für Abstimmungen (bleibt auch nach "Haushalt verlassen" erhalten)
+  static memberId() {
+    let id = localStorage.getItem("haushalt-member");
+    if (!id) { id = Session.generate().slice(0, 8).toLowerCase(); localStorage.setItem("haushalt-member", id); }
+    return id;
+  }
 
   // Neuer zufälliger Code, 12 Zeichen (ohne verwechselbare Zeichen wie 0/O, 1/I)
   static generate() {
@@ -158,17 +168,29 @@ class Repository {
   addDish(data) { this.fire(addDoc(this.col("dishes"), { ...data, createdAt: Date.now() })); }
   updateDish(id, data) { this.fire(updateDoc(this.ref("dishes", id), data)); }
   deleteDish(id) { this.fire(deleteDoc(this.ref("dishes", id))); }
-  // Standardgerichte einmalig anlegen. Feste IDs: legen zwei iPhones gleichzeitig an, entstehen keine Doppelten.
-  seedDishes(list) {
+  // Standardgerichte anlegen. Feste IDs: legen zwei iPhones gleichzeitig an, entstehen keine Doppelten.
+  // knownIds = alle Standardgerichte, die dem Haushalt je angelegt wurden (damit gelöschte nicht zurückkehren).
+  seedDishes(list, knownIds) {
     const batch = writeBatch(this.db);
-    list.forEach((d) => batch.set(this.ref("dishes", d.id), { name: d.name, ingredients: d.ingredients, createdAt: Date.now() }));
-    batch.set(this.ref("meta", "seed"), { dishes: true, at: Date.now() }); // Merker: nicht erneut anlegen
+    list.forEach((d) => batch.set(this.ref("dishes", d.id), { name: d.name, ingredients: d.ingredients, effort: d.effort, createdAt: Date.now() }));
+    batch.set(this.ref("meta", "seed"), { dishes: true, ids: knownIds, at: Date.now() }, { merge: true });
     this.fire(batch.commit());
   }
+  markSeeded(knownIds) { this.fire(setDoc(this.ref("meta", "seed"), { dishes: true, ids: knownIds }, { merge: true })); }
 
-  // --- Wochenmenü: menu/{Wochenschlüssel} = { plan: { gerichtId: Wochentag 0-6 } } ---
-  setMenuDay(week, dishId, day) { this.fire(setDoc(this.ref("menu", week), { plan: { [dishId]: day } }, { merge: true })); }
-  removeFromMenu(week, dishId) { this.fire(setDoc(this.ref("menu", week), { plan: { [dishId]: deleteField() } }, { merge: true })); }
+  // --- Personen (Name + Farbe): meta/member-{id} ---
+  saveMember(id, data) { this.fire(setDoc(this.ref("meta", "member-" + id), data)); }
+
+  // --- Menü: menu/queue = { order: [gerichtId], votes: { gerichtId: { personId: true } }, start } ---
+  // dropped: Gerichte, deren Stimmen gelöscht werden
+  saveQueue(data, dropped = []) {
+    const votes = {};
+    dropped.forEach((id) => { votes[id] = deleteField(); });
+    this.fire(setDoc(this.ref("menu", "queue"), { ...data, ...(dropped.length ? { votes } : {}) }, { merge: true }));
+  }
+  setVote(dishId, personId, on) {
+    this.fire(setDoc(this.ref("menu", "queue"), { votes: { [dishId]: { [personId]: on ? true : deleteField() } } }, { merge: true }));
+  }
 
   // --- Automatisch hinzugefügte Einkaufspositionen (feste ID, dadurch doppelt-sicher) ---
   setAutoItem(id, data) { this.fire(setDoc(this.ref("items", id), data)); }
@@ -249,7 +271,8 @@ class Modal {
     Toast.hide(true); // Hinweis nicht über dem Dialog stehen lassen
     const sheet = h("div", { class: "sheet" });
     const overlay = h("div", { class: "overlay", id: "modal", onclick: (e) => { if (e.target === overlay) Modal.close(); } }, sheet);
-    sheet.append(h("div", { class: "grabber", role: "button", "aria-label": "Schließen" }), ...content);
+    // null/false/0 (z. B. aus `bedingung && h(...)`) dürfen nicht als Text erscheinen
+    sheet.append(h("div", { class: "grabber", role: "button", "aria-label": "Schließen" }), ...content.filter((c) => c));
     Modal.enableDrag(sheet, overlay);
     document.body.append(overlay);
   }
@@ -348,6 +371,20 @@ class Week {
       label: `KW ${number} · ${fmt(days[0])} – ${fmt(days[6])}`
     };
   }
+
+  // Tag in `offset` Tagen ab heute: Datum, Wochen-Schlüssel (für die Einkaufsliste) und Wochentag-Index (0 = Montag)
+  static slot(offset, now = new Date()) {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+    return { date, key: Week.current(date).key, day: (date.getDay() + 6) % 7 };
+  }
+  // Datum als "JJJJ-MM-TT" (zum Speichern) und Tage zwischen zwei solchen Werten
+  static dateId(now = new Date()) {
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  }
+  static daysBetween(fromId, toId) {
+    const t = (id) => { const [y, m, d] = id.split("-").map(Number); return Date.UTC(y, m - 1, d); };
+    return Math.round((t(toId) - t(fromId)) / DAY);
+  }
 }
 
 // =====================================================================
@@ -418,13 +455,29 @@ class DishCatalog {
       .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   }
 
-  // Alle Standardgerichte als { id, name, ingredients }
+  // Aufwand 1 (schnell) bis 5 (aufwendig); nicht aufgeführte Gerichte = 3
+  static EFFORT = {
+    1: ["abendbrot", "ruehrei-mit-brot", "pellkartoffeln-mit-quark", "spaghetti-mit-tomatensauce", "milchreis-mit-zimt-und-zucker", "griechischer-salat-mit-fladenbrot"],
+    2: ["spaghetti-carbonara", "gnocchi-mit-tomatensauce", "tortellini-in-sahnesauce", "kaesespaetzle", "wraps-mit-haehnchen", "currywurst-mit-pommes",
+      "bratwurst-mit-kartoffelpueree", "fischstaebchen-mit-kartoffelpueree", "bratkartoffeln-mit-spiegelei", "lachs-mit-reis-und-brokkoli", "pfannkuchen",
+      "tacos", "nudelauflauf-mit-schinken", "kartoffelsalat-mit-wuerstchen", "tomatensuppe", "ofengemuese-mit-feta", "kartoffelauflauf",
+      "gebratene-nudeln-mit-gemuese", "hackfleischpfanne-mit-reis"],
+    4: ["lasagne", "pizza-selbstgemacht", "flammkuchen", "quiche-lorraine", "schnitzel-mit-pommes", "backfisch-mit-kartoffelsalat", "kaiserschmarrn",
+      "risotto-mit-champignons", "reibekuchen-mit-apfelmus", "koenigsberger-klopse", "huehnersuppe"],
+    5: ["rinderrouladen-mit-rotkohl", "schweinebraten-mit-knoedeln", "gulasch-mit-nudeln"]
+  };
+  static effortOf(dish) {
+    const slug = dish.id?.startsWith("std-") ? dish.id.slice(4) : null;
+    const hit = Object.entries(DishCatalog.EFFORT).find(([, slugs]) => slugs.includes(slug));
+    return hit ? Number(hit[0]) : 3;
+  }
+
+  // Alle Standardgerichte als { id, name, ingredients, effort }
   static all() {
-    return DishCatalog.DEFAULTS.map(([name, ingredients]) => ({
-      id: "std-" + DishCatalog.slug(name),
-      name,
-      ingredients: ingredients.split(",").map((z) => z.trim())
-    }));
+    return DishCatalog.DEFAULTS.map(([name, ingredients]) => {
+      const id = "std-" + DishCatalog.slug(name);
+      return { id, name, ingredients: ingredients.split(",").map((z) => z.trim()), effort: DishCatalog.effortOf({ id }) };
+    });
   }
 }
 
@@ -766,158 +819,394 @@ class ShoppingView {
 }
 
 // =====================================================================
-//  DishesView: Gerichte, Wochenmenü mit Tagesplan, Abgleich mit der Einkaufsliste
-//  Daten: dishes/{id} = { name, ingredients }, menu/{Woche} = { plan: { gerichtId: Tag } }
+//  DragSort: Zeilen per Ziehen am Griff umsortieren.
+//  Die gezogene Zeile folgt dem Finger und tauscht live den Platz mit ihren Nachbarn.
+//  Zeilen müssen die Klasse "filled" und data-id haben; onDrop(ids) bekommt die neue Reihenfolge.
+// =====================================================================
+class DragSort {
+  constructor(container, onDrop) { this.container = container; this.onDrop = onDrop; }
+
+  // Benachbarte ziehbare Zeile (dir: -1 = darüber, 1 = darunter)
+  neighbor(row, dir) {
+    const el = dir < 0 ? row.previousElementSibling : row.nextElementSibling;
+    return el?.classList.contains("filled") ? el : null;
+  }
+
+  // Beim Drücken auf den Griff einer Zeile aufrufen (pointerdown)
+  start(e, row) {
+    e.preventDefault();
+    const handle = e.currentTarget;
+    handle.setPointerCapture(e.pointerId);
+    const grab = e.clientY - row.getBoundingClientRect().top; // wo die Zeile angefasst wurde
+    row.classList.add("dragging");
+
+    // Zeile mit dem Finger mitbewegen; liefert Oberkante und Mitte der gezogenen Zeile
+    const follow = (y) => {
+      row.style.transform = "none";
+      const natural = row.getBoundingClientRect();
+      const top = y - grab;
+      row.style.transform = `translateY(${top - natural.top}px)`;
+      return top + natural.height / 2;
+    };
+    const mid = (el) => { const r = el.getBoundingClientRect(); return r.top + r.height / 2; };
+
+    const move = (ev) => {
+      const center = follow(ev.clientY);
+      const prev = this.neighbor(row, -1), next = this.neighbor(row, 1);
+      if (prev && center < mid(prev)) { prev.before(row); follow(ev.clientY); }
+      else if (next && center > mid(next)) { next.after(row); follow(ev.clientY); }
+    };
+    const end = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", end);
+      handle.removeEventListener("pointercancel", end);
+      row.style.transform = "";
+      row.classList.remove("dragging");
+      this.onDrop([...this.container.querySelectorAll(".plan-day.filled")].map((r) => r.dataset.id));
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", end);
+    handle.addEventListener("pointercancel", end);
+  }
+}
+
+// =====================================================================
+//  DishesView: Gerichte, Abstimmung, Menü der nächsten Tage, Abgleich mit der Einkaufsliste
+//  Daten:
+//    dishes/{id}        = { name, ingredients, effort (1–5) }
+//    meta/member-{id}   = { name, color }          (ein Profil je Gerät/Person)
+//    menu/queue         = { order: [gerichtId], votes: { gerichtId: { personId: true } }, start: "JJJJ-MM-TT" }
+//  Ablauf: Wer für ein Gericht stimmt, nimmt es in die Reihenfolge auf. Das erste Gericht gehört zu "start"
+//  (= heute), jedes weitere zum Folgetag (ein warmes Gericht pro Tag). Sind es mehr als 7, läuft der Plan
+//  einfach in die nächste Woche weiter. Vergangene Tage fallen automatisch heraus.
 // =====================================================================
 class DishesView {
+  static COLORS = ["#1f7aff", "#ff8a1f", "#22b573", "#ee5a9b", "#8b5cf6", "#14b8c6"];
+  static SORTS = [["name", "A–Z"], ["easy", "Leicht zuerst"], ["hard", "Aufwendig zuerst"]];
+  static SUGGESTIONS = 3;
+  static UNKNOWN_COLOR = "#9aa4b2";
+
   constructor(repo, shopping) {
     this.repo = repo;
     this.shopping = shopping;          // für den Abgleich mit der Einkaufsliste
     this.sync = new MenuSync(repo);
     this.dishes = [];
-    this.meta = [];                    // Merker-Dokumente (z. B. "Standardgerichte schon angelegt")
+    this.meta = [];                    // Merker (Standardgerichte angelegt) und Profile
     this.loaded = { dishes: false, meta: false };
-    this.seeded = false;
+    this.seeding = false;
     this.query = "";
-    this.week = Week.current();
-    this.plan = {};                    // gerichtId -> Wochentag (0 = Montag)
+    this.sort = "name";
+    this.me = Session.memberId();      // Kennung dieses Geräts
+    this.todayId = Week.dateId();
+    this.queue = { order: [], votes: {}, start: null };
+    this.order = [];                   // Reihenfolge der geplanten Gerichte (Index 0 = heute)
+    this.plan = {};                    // gerichtId -> Tag (0 = heute)
+    this.suggested = Array(DishesView.SUGGESTIONS).fill(null);
     this.stopMenu = null;
 
     this.search = h("input", { type: "text", placeholder: "Gericht suchen oder neu anlegen", autocomplete: "off", enterkeyhint: "search" });
     this.search.addEventListener("input", () => { this.query = this.search.value.trim().toLowerCase(); this.renderList(); });
     this.planBox = h("div", { class: "card plan" });
+    this.suggestBox = h("div", { class: "card suggest" });
+    this.sortBox = h("div", { class: "seg-row" });
     this.listBox = h("div", { class: "card dish-list" });
+    this.drag = new DragSort(this.planBox, (ids) => this.reorder(ids));
     this.el = h("section", { class: "content dishes hidden" },
       h("form", { class: "add-row", onsubmit: (e) => { e.preventDefault(); this.search.blur(); } },
         this.search,
         h("button", { class: "btn primary add-btn", type: "button", "aria-label": "Neues Gericht",
           onclick: () => this.openDishEditor(null, this.search.value.trim()) }, Icons.get("plus", 22))),
-      this.planBox, this.listBox);
+      this.planBox, this.suggestBox, this.sortBox, this.listBox);
 
     this.render();
     repo.listen("dishes", (list, fromCache) => {
       this.dishes = list.sort((a, b) => a.name.localeCompare(b.name, "de"));
       if (!fromCache) this.loaded.dishes = true;
+      this.updatePlan();
       this.render();
       this.trySeed();
     });
     repo.listen("meta", (list, fromCache) => {
       this.meta = list;
       if (!fromCache) this.loaded.meta = true;
+      this.render();
       this.trySeed();
     });
     this.subscribeMenu();
   }
 
-  // Beim allerersten Öffnen die Standardgerichte anlegen (nur einmal pro Haushalt, erst wenn der Server geantwortet hat)
+  // ----- Standardgerichte -----
+  // Beim ersten Öffnen alle anlegen. Danach nur Standardgerichte, die dem Haushalt noch NIE angelegt wurden:
+  // bereits gelöschte Gerichte kommen bei Updates nicht zurück. (meta/seed.ids merkt sich alle schon angelegten.)
   trySeed() {
-    if (this.seeded || !this.loaded.dishes || !this.loaded.meta) return;
-    if (this.dishes.length || this.meta.some((m) => m.id === "seed")) return;
-    this.seeded = true;
-    this.repo.seedDishes(DishCatalog.all());
+    if (this.seeding || !this.loaded.dishes || !this.loaded.meta) return;
+    const marker = this.meta.find((m) => m.id === "seed");
+    const all = DishCatalog.all();
+    if (!marker) {
+      if (this.dishes.length) return; // Haushalt hat schon eigene Gerichte: nichts automatisch anlegen
+      this.seeding = true;
+      return this.repo.seedDishes(all, all.map((d) => d.id));
+    }
+    if (!marker.ids) { // ältere App-Version: alles Bisherige gilt als bekannt, nichts wird nachträglich angelegt
+      this.seeding = true;
+      return this.repo.markSeeded(all.map((d) => d.id));
+    }
+    const fresh = all.filter((d) => !marker.ids.includes(d.id));
+    if (fresh.length) {
+      this.seeding = true;
+      this.repo.seedDishes(fresh, [...marker.ids, ...fresh.map((d) => d.id)]);
+    }
   }
 
-  // Menü der aktuellen Kalenderwoche beobachten
+  // ----- Personen und Farben -----
+  members() { return this.meta.filter((m) => m.id.startsWith("member-")).map((m) => ({ id: m.id.slice(7), name: m.name, color: m.color })); }
+  member(id) { return this.members().find((m) => m.id === id) ?? { id, name: "Unbekannt", color: DishesView.UNKNOWN_COLOR }; }
+  myProfile() { return this.members().find((m) => m.id === this.me); }
+
+  // Dialog für Name und Farbe. after() wird nach dem Speichern aufgerufen (z. B. um die Stimme abzugeben).
+  openProfile(after) {
+    const mine = this.myProfile();
+    const taken = this.members().filter((m) => m.id !== this.me).map((m) => m.color);
+    let color = mine?.color ?? DishesView.COLORS.find((c) => !taken.includes(c));
+    const name = h("input", { type: "text", placeholder: "Dein Name", value: mine?.name ?? "", autocomplete: "off", autocapitalize: "words", maxlength: "20" });
+    const swatches = DishesView.COLORS.map((c) => {
+      const b = h("button", { class: "swatch" + (c === color ? " on" : ""), type: "button", style: `background:${c}`, "aria-label": "Farbe wählen",
+        onclick: () => { color = c; swatches.forEach((s) => s.classList.toggle("on", s === b)); } });
+      if (taken.includes(c)) b.disabled = true; // Farbe gehört schon jemand anderem
+      return b;
+    });
+    const save = () => {
+      const n = name.value.trim();
+      if (!n) return name.focus();
+      this.repo.saveMember(this.me, { name: n, color });
+      // lokal sofort übernehmen, damit die Stimme direkt in der richtigen Farbe erscheint
+      this.meta = [...this.meta.filter((m) => m.id !== "member-" + this.me), { id: "member-" + this.me, name: n, color }];
+      Modal.close();
+      this.render();
+      after?.();
+    };
+    Modal.open(
+      h("h3", {}, mine ? "Mein Profil" : "Wer bist du?"),
+      h("p", { class: "hint" }, "Name und Farbe zeigen, von wem eine Stimme kommt."),
+      h("div", { class: "field" }, h("label", {}, "Name"), name),
+      h("div", { class: "field" }, h("label", {}, "Farbe"), h("div", { class: "swatches" }, ...swatches)),
+      h("button", { class: "btn primary block", onclick: save }, "Speichern"));
+  }
+
+  // Farbige Punkte der Personen, die für ein Gericht gestimmt haben
+  voteDots(dishId) {
+    return h("span", { class: "votes" }, ...this.votersOf(dishId).map((id) =>
+      h("i", { class: "vote-dot", style: `background:${this.member(id).color}`, title: this.member(id).name })));
+  }
+  votersOf(dishId) { return Object.keys(this.queue.votes[dishId] ?? {}); }
+
+  // ----- Menü-Warteschlange -----
   subscribeMenu() {
     this.stopMenu?.();
-    this.week = Week.current();
-    this.stopMenu = this.repo.listenDoc("menu", this.week.key, (data) => {
-      this.plan = data?.plan ?? {};
+    this.stopMenu = this.repo.listenDoc("menu", "queue", (data) => {
+      this.queue = { order: data?.order ?? [], votes: data?.votes ?? {}, start: data?.start ?? null };
+      this.rollover();
+      this.updatePlan();
       this.render();
     });
   }
-  // Bei Wochenwechsel automatisch auf das neue (leere) Wochenmenü umschalten
-  checkWeek() { if (Week.current().key !== this.week.key) this.subscribeMenu(); }
+  // Nach Mitternacht (App wieder geöffnet): vergangene Tage aus dem Plan nehmen
+  checkDay() {
+    if (Week.dateId() === this.todayId) return;
+    this.todayId = Week.dateId();
+    this.rollover();
+    this.updatePlan();
+    this.render();
+    this.syncShopping();
+  }
+  // Gerichte, deren Tag vorbei ist, fallen heraus; der Plan beginnt wieder bei heute
+  rollover() {
+    const offset = this.queue.start ? Week.daysBetween(this.queue.start, this.todayId) : 0;
+    if (offset <= 0) return;
+    const gone = this.queue.order.slice(0, offset);
+    const order = this.queue.order.slice(offset);
+    gone.forEach((id) => delete this.queue.votes[id]);
+    this.queue = { ...this.queue, order, start: this.todayId };
+    this.repo.saveQueue({ order, start: this.todayId }, gone);
+    this.syncShopping();
+  }
+  // Abgeleitete Daten: Reihenfolge ohne gelöschte Gerichte und Tag je Gericht
+  updatePlan() {
+    const known = new Set(this.dishes.map((d) => d.id));
+    this.order = this.queue.order.filter((id) => !this.loaded.dishes || known.has(id));
+    this.plan = {};
+    this.order.forEach((id, i) => { this.plan[id] = i; });
+  }
+  // Neue Reihenfolge speichern (dropped: Gerichte, die aus dem Menü fliegen, samt Stimmen)
+  setOrder(order, dropped = []) {
+    dropped.forEach((id) => delete this.queue.votes[id]);
+    this.queue = { ...this.queue, order, start: this.todayId };
+    this.repo.saveQueue({ order, start: this.todayId }, dropped);
+    this.updatePlan();
+    this.render();
+    this.syncShopping();
+  }
+  // Nach dem Ziehen: neue Reihenfolge übernehmen, falls sie sich geändert hat
+  reorder(ids) {
+    if (ids.length === this.order.length && ids.every((id, i) => id === this.order[i])) return;
+    this.setOrder(ids);
+  }
 
-  render() { this.renderPlan(); this.renderList(); }
+  // ----- Abstimmung -----
+  // Meine Stimme für ein Gericht geben oder zurückziehen. Ohne Stimmen verlässt ein Gericht das Menü.
+  vote(dish) {
+    const voters = this.votersOf(dish.id);
+    const mine = voters.includes(this.me);
+    if (!mine && !this.myProfile()) return this.openProfile(() => this.vote(dish));
+    const v = (this.queue.votes[dish.id] ??= {});
+    if (mine) delete v[this.me]; else v[this.me] = true;
+    this.repo.setVote(dish.id, this.me, !mine);
+    if (!mine && !(dish.id in this.plan)) this.setOrder([...this.order, dish.id]);          // neu im Menü
+    else if (mine && voters.length === 1) this.setOrder(this.order.filter((id) => id !== dish.id), [dish.id]); // letzte Stimme weg
+    else this.render();
+  }
+  removeFromMenu(dish) { this.setOrder(this.order.filter((id) => id !== dish.id), [dish.id]); }
 
-  // ----- Wochenmenü: Tag für Tag -----
-  renderPlan() {
-    const w = this.week;
-    const rows = w.days.map((date, i) => {
-      const inDay = this.dishes.filter((d) => this.plan[d.id] === i);
-      return h("div", { class: "plan-day" + (i === w.today ? " today" : "") },
-        h("div", { class: "plan-label" }, h("strong", {}, Week.DAYS[i]), h("small", {}, `${date.getDate()}.${date.getMonth() + 1}.`)),
-        h("div", { class: "plan-dishes" }, ...(inDay.length
-          ? inDay.map((d) => h("button", { class: "chip dish-chip", onclick: () => this.openDayPicker(d) }, d.name))
-          : [h("span", { class: "plan-empty" }, "–")])));
+  // Auswahl für ein Gericht im Menü: Tag, Stimmen, Stimme abgeben/zurückziehen, entfernen
+  openDishSheet(dish) {
+    const slot = Week.slot(this.plan[dish.id]);
+    const mine = this.votersOf(dish.id).includes(this.me);
+    const voters = this.votersOf(dish.id).map((id) => {
+      const m = this.member(id);
+      return h("div", { class: "voter" }, h("i", { class: "vote-dot", style: `background:${m.color}` }), m.name);
     });
-    const hasPlan = Object.keys(this.plan).length > 0;
-    this.planBox.replaceChildren(
-      h("div", { class: "plan-head" }, h("h2", {}, "Wochenmenü"), h("span", {}, w.label)),
-      ...(hasPlan ? rows : [h("p", { class: "hint plan-hint" }, "Hake unten Gerichte an. Sie werden auf die Tage verteilt, und die Zutaten landen auf der Einkaufsliste.")]));
-  }
-
-  // Nächster passender Tag: ab heute der Tag mit den wenigsten Gerichten (bei Gleichstand der frühere)
-  pickDay() {
-    const counts = Array(7).fill(0);
-    Object.values(this.plan).forEach((d) => { if (d in counts) counts[d] += 1; });
-    let best = this.week.today;
-    for (let d = this.week.today; d < 7; d++) if (counts[d] < counts[best]) best = d;
-    return best;
-  }
-
-  // Tag eines Gerichts ändern oder entfernen
-  openDayPicker(dish) {
-    const current = this.plan[dish.id];
-    const buttons = this.week.days.map((date, i) =>
-      h("button", { class: "day-btn" + (i === current ? " on" : "") + (i === this.week.today ? " today" : ""), onclick: () => this.setDay(dish, i) },
-        h("strong", {}, Week.DAYS[i]), h("small", {}, String(date.getDate()))));
     Modal.open(
       h("h3", {}, dish.name),
-      h("p", { class: "hint" }, "An welchem Tag soll gekocht werden?"),
-      h("div", { class: "day-grid" }, ...buttons),
-      h("button", { class: "btn danger block", onclick: () => { Modal.close(); this.toggle(dish); } }, "Aus dem Menü nehmen"));
-  }
-  setDay(dish, day) {
-    this.plan[dish.id] = day;
-    this.repo.setMenuDay(this.week.key, dish.id, day);
-    Modal.close();
-    this.render();
+      h("p", { class: "hint" }, `${Week.DAYS[slot.day]}, ${slot.date.getDate()}.${slot.date.getMonth() + 1}. · Ziehe den Griff im Menü, um die Reihenfolge zu ändern.`),
+      h("div", { class: "field" }, h("label", {}, "Stimmen"), h("div", { class: "voters" }, ...voters)),
+      h("button", { class: "btn soft block", onclick: () => { Modal.close(); this.vote(dish); } }, mine ? "Meine Stimme zurückziehen" : "Auch dafür stimmen"),
+      h("button", { class: "btn danger block", onclick: () => { Modal.close(); this.removeFromMenu(dish); } }, "Aus dem Menü nehmen"));
   }
 
-  // ----- Gerichteliste -----
+  render() { this.renderPlan(); this.renderSuggestions(); this.renderSort(); this.renderList(); }
+
+  // ----- Menü: ein Gericht pro Tag, ab heute -----
+  renderPlan() {
+    const first = Week.slot(0).date, last = Week.slot(6).date;
+    const byId = new Map(this.dishes.map((d) => [d.id, d]));
+    const days = Math.max(7, this.order.length);
+    const rows = Array.from({ length: days }, (_, i) => {
+      const slot = Week.slot(i);
+      const dish = byId.get(this.order[i]);
+      const label = h("div", { class: "plan-label" },
+        h("strong", {}, i === 0 ? "Heute" : Week.DAYS[slot.day]), h("small", {}, `${slot.date.getDate()}.${slot.date.getMonth() + 1}.`));
+      const row = h("div", { class: "plan-day" + (i === 0 ? " today" : "") + (i === 7 ? " week-break" : "") + (dish ? " filled" : ""), "data-id": dish?.id ?? "" }, label);
+      if (!dish) { row.append(h("div", { class: "plan-dishes" }, h("span", { class: "plan-empty" }, "–"))); return row; }
+      row.append(
+        h("button", { class: "plan-dish", onclick: () => this.openDishSheet(dish) }, h("span", { class: "dish-name" }, dish.name), this.voteDots(dish.id)),
+        h("button", { class: "grip", type: "button", "aria-label": "Verschieben", onpointerdown: (e) => this.drag.start(e, row) }, Icons.get("grip", 20)));
+      return row;
+    });
+    const fmt = (d) => `${d.getDate()}.${d.getMonth() + 1}.`;
+    this.planBox.replaceChildren(
+      h("div", { class: "plan-head" }, h("h2", {}, "Menü"), h("span", {}, `${fmt(first)} – ${fmt(last)}`)),
+      this.legend(),
+      ...(this.order.length ? rows : [h("p", { class: "hint plan-hint" }, "Stimme unten für Gerichte ab. Jedes Gericht bekommt einen eigenen Tag, die Zutaten landen auf der Einkaufsliste.")]));
+  }
+
+  // Wer stimmt mit? Farbe und Name jeder Person; auf die eigene tippen ändert das Profil
+  legend() {
+    const mine = this.myProfile();
+    const people = this.members().map((m) => {
+      const attrs = { class: "member" + (m.id === this.me ? " me" : ""), type: "button" };
+      if (m.id === this.me) attrs.onclick = () => this.openProfile();
+      return h("button", attrs, h("i", { class: "vote-dot", style: `background:${m.color}` }), m.name);
+    });
+    if (!mine) people.push(h("button", { class: "member me", type: "button", onclick: () => this.openProfile() }, "Profil anlegen"));
+    return h("div", { class: "legend" }, ...people);
+  }
+
+  // ----- Aufwand -----
+  static effortOf(dish) { return dish.effort ?? DishCatalog.effortOf(dish); }
+  effortDots(n) {
+    return h("span", { class: "effort", title: `Aufwand ${n} von 5`, "aria-label": `Aufwand ${n} von 5` },
+      ...Array.from({ length: 5 }, (_, i) => h("i", { class: i < n ? "on" : "" })));
+  }
+
+  // ----- Drei Zufallsvorschläge: Tippen = abstimmen, der Platz füllt sich neu -----
+  // Freie Plätze (leer oder inzwischen im Menü) mit zufälligen Gerichten füllen; avoid wird nach Möglichkeit gemieden
+  fillSuggestions(avoid = []) {
+    const free = this.dishes.filter((d) => !(d.id in this.plan));
+    const slots = this.suggested.map((id) => (free.some((d) => d.id === id) ? id : null));
+    const draw = (pool) => {
+      const options = pool.filter((d) => !slots.includes(d.id));
+      return options.length ? options[Math.floor(Math.random() * options.length)].id : null;
+    };
+    slots.forEach((id, i) => { if (!id) slots[i] = draw(free.filter((d) => !avoid.includes(d.id))) ?? draw(free); });
+    this.suggested = slots;
+  }
+  shuffleSuggestions() {
+    const old = this.suggested.filter(Boolean);
+    this.suggested = Array(DishesView.SUGGESTIONS).fill(null);
+    this.fillSuggestions(old);
+    this.renderSuggestions(false);
+  }
+  renderSuggestions(refill = true) {
+    if (!this.loaded.dishes && !this.dishes.length) { this.suggestBox.replaceChildren(); return; }
+    if (refill) this.fillSuggestions();
+    const byId = new Map(this.dishes.map((d) => [d.id, d]));
+    const buttons = this.suggested.map((id) => byId.get(id)).filter(Boolean).map((d) =>
+      h("button", { class: "suggest-dish", onclick: () => this.vote(d) },
+        h("span", { class: "dish-name" }, d.name), this.effortDots(DishesView.effortOf(d))));
+    if (!buttons.length) { this.suggestBox.replaceChildren(); return; }
+    this.suggestBox.replaceChildren(
+      h("div", { class: "suggest-list" }, ...buttons),
+      h("button", { class: "icon-btn suggest-shuffle", type: "button", "aria-label": "Vorschläge austauschen", onclick: () => this.shuffleSuggestions() }, Icons.get("refresh", 22)));
+  }
+
+  // ----- Gerichteliste mit Sortierung -----
+  renderSort() {
+    this.sortBox.replaceChildren(...DishesView.SORTS.map(([key, text]) =>
+      h("button", { class: "seg" + (this.sort === key ? " on" : ""), type: "button", onclick: () => { this.sort = key; this.renderSort(); this.renderList(); } }, text)));
+  }
+  sorted(list) {
+    const by = (d) => DishesView.effortOf(d);
+    const byName = (a, b) => a.name.localeCompare(b.name, "de");
+    if (this.sort === "easy") return [...list].sort((a, b) => by(a) - by(b) || byName(a, b));
+    if (this.sort === "hard") return [...list].sort((a, b) => by(b) - by(a) || byName(a, b));
+    return [...list].sort(byName);
+  }
+
   renderList() {
     if (!this.loaded.dishes && !this.dishes.length) {
       this.listBox.replaceChildren(h("div", { class: "empty" }, "Gerichte werden geladen …"));
       return;
     }
     const q = this.query;
-    const shown = this.dishes.filter((d) => !q || d.name.toLowerCase().includes(q)
-      || (d.ingredients || []).some((n) => n.toLowerCase().includes(q)));
+    const shown = this.sorted(this.dishes.filter((d) => !q || d.name.toLowerCase().includes(q)
+      || (d.ingredients || []).some((n) => n.toLowerCase().includes(q))));
     this.listBox.replaceChildren(...(shown.length ? shown.map((d) => this.dishRow(d))
       : [h("div", { class: "empty" }, q ? "Kein Gericht gefunden. Mit + kannst du es neu anlegen." : "Noch keine Gerichte angelegt.")]));
   }
 
   dishRow(dish) {
     const on = dish.id in this.plan;
+    const mine = this.votersOf(dish.id).includes(this.me);
+    const check = h("button", { class: "check", "aria-label": mine ? "Meine Stimme zurückziehen" : "Dafür stimmen", onclick: () => this.vote(dish) },
+      mine ? Icons.get("check", 15) : null);
+    if (mine) check.style.background = this.member(this.me).color;
     return h("div", { class: "dish" + (on ? " on" : "") },
-      h("button", { class: "check", "aria-label": on ? "Aus dem Menü nehmen" : "Ins Menü aufnehmen", onclick: () => this.toggle(dish) },
-        on ? Icons.get("check", 15) : null),
-      h("button", { class: "dish-main", onclick: () => this.toggle(dish) },
-        h("span", { class: "dish-name" }, dish.name),
+      check,
+      h("button", { class: "dish-main", onclick: () => this.vote(dish) },
+        h("span", { class: "dish-title" }, h("span", { class: "dish-name" }, dish.name), this.voteDots(dish.id)),
         h("span", { class: "dish-ing" }, (dish.ingredients || []).join(", "))),
+      this.effortDots(DishesView.effortOf(dish)),
       h("button", { class: "del", "aria-label": "Bearbeiten", onclick: () => this.openDishEditor(dish) }, Icons.get("edit", 18)));
   }
 
-  // ----- Menü ändern und Einkaufsliste abgleichen -----
-  toggle(dish) {
-    if (dish.id in this.plan) {
-      delete this.plan[dish.id];
-      this.repo.removeFromMenu(this.week.key, dish.id);
-    } else {
-      const day = this.pickDay();
-      this.plan[dish.id] = day;
-      this.repo.setMenuDay(this.week.key, dish.id, day);
-    }
-    this.render();
-    this.syncShopping();
-  }
-
-  // Einkaufsliste mit dem Menü abgleichen (erst wenn die Liste vom Server geladen ist)
+  // Einkaufsliste mit dem Menü abgleichen (erst wenn die Liste vom Server geladen ist).
+  // Jede Kalenderwoche hat ihre eigenen automatischen Einträge, daher wird je Woche abgeglichen.
   syncShopping(dishes = this.dishes, plan = this.plan) {
-    const week = this.week.key;
-    this.shopping.whenLoaded(() => this.sync.reconcile(week, plan, dishes, this.shopping.items));
+    const byKey = {};
+    const keys = new Set([Week.slot(-7).key]);                      // Vorwoche: alte automatische Einträge aufräumen
+    for (let i = 0; i < 7; i++) keys.add(Week.slot(i).key);
+    Object.entries(plan).forEach(([id, i]) => { const k = Week.slot(i).key; keys.add(k); (byKey[k] ??= {})[id] = i; });
+    this.shopping.whenLoaded(() => keys.forEach((k) => this.sync.reconcile(k, byKey[k] ?? {}, dishes, this.shopping.items)));
   }
 
   // ----- Gericht anlegen / bearbeiten -----
@@ -925,12 +1214,20 @@ class DishesView {
     const name = h("input", { type: "text", placeholder: "z. B. Lieblings-Eintopf", value: dish?.name ?? presetName, autocomplete: "off", autocapitalize: "sentences" });
     const ingredients = new ItemListField(dish?.ingredients ?? [], "Zutat hinzufügen", (t) => this.shopping.normalizeName(t));
 
+    // Aufwand 1 (schnell) bis 5 (aufwendig)
+    let effort = dish ? DishesView.effortOf(dish) : 3;
+    const buttons = [1, 2, 3, 4, 5].map((n) => {
+      const b = h("button", { class: "effort-btn" + (n === effort ? " on" : ""), type: "button",
+        onclick: () => { effort = n; buttons.forEach((x, i) => x.classList.toggle("on", i + 1 === n)); } }, String(n));
+      return b;
+    });
+
     const save = () => {
       ingredients.add(false); // noch nicht bestätigte Eingabe nicht verlieren
       const n = name.value.trim();
       if (!n) return name.focus();
       if (!ingredients.items.length) return ingredients.input.focus();
-      const data = { name: n, ingredients: ingredients.items };
+      const data = { name: n, ingredients: ingredients.items, effort };
       if (dish) {
         this.repo.updateDish(dish.id, data);
         // Ist das Gericht im Menü, die Einkaufsliste mit den geänderten Zutaten abgleichen
@@ -944,19 +1241,14 @@ class DishesView {
     const remove = () => {
       if (!confirm(`Gericht „${dish.name}“ wirklich löschen?`)) return;
       this.repo.deleteDish(dish.id);
-      if (dish.id in this.plan) {
-        const plan = { ...this.plan };
-        delete plan[dish.id];
-        this.plan = plan;
-        this.repo.removeFromMenu(this.week.key, dish.id);
-        this.syncShopping(this.dishes.filter((d) => d.id !== dish.id), plan);
-      }
+      if (dish.id in this.plan) this.setOrder(this.order.filter((id) => id !== dish.id), [dish.id]);
       Modal.close();
     };
 
     Modal.open(
       h("h3", {}, dish ? "Gericht bearbeiten" : "Neues Gericht"),
       h("div", { class: "field" }, h("label", {}, "Name"), name),
+      h("div", { class: "field" }, h("label", {}, "Aufwand (1 = schnell, 5 = aufwendig)"), h("div", { class: "effort-pick" }, ...buttons)),
       h("div", { class: "field" }, h("label", {}, "Zutaten"), ingredients.el),
       h("button", { class: "btn primary block", onclick: save }, "Speichern"),
       dish && h("button", { class: "btn danger block", onclick: remove }, "Löschen"));
@@ -987,8 +1279,12 @@ class TasksView {
     repo.listen("tasks", (list) => { this.tasks = list; this.render(); });
   }
 
+  // Anzahl fälliger (Verhältnis >= 100 %) Aufgaben – steuert die rote Markierung am Reiter
+  dueCount(now = Date.now()) { return this.tasks.filter((t) => ScoreCalculator.remaining(t, now) <= 0).length; }
+
   render() {
     const now = Date.now();
+    this.onDue?.(this.dueCount(now));
     this.renderScore(now);
     // Nach Fälligkeit sortieren: überfällig zuerst, dann die als Nächstes anstehenden
     const sorted = [...this.tasks].sort((a, b) => ScoreCalculator.remaining(a, now) - ScoreCalculator.remaining(b, now));
@@ -1173,11 +1469,19 @@ class App {
     const header = h("div", { class: "header" }, h("div", {}, this.title, this.sub),
       h("button", { class: "icon-btn", onclick: () => this.openSettings(code) }, Icons.get("settings", 22)));
 
+    // Das Symbol sitzt in einem Rahmen, damit die rote Markierung (Badge) darauf positioniert werden kann
+    const icon = (name) => h("span", { class: "tab-icon" }, Icons.get(name, 24), h("i", { class: "badge" }));
     this.tabButtons = {
-      shopping: h("button", { class: "tab", onclick: () => this.select("shopping") }, Icons.get("cart", 24), "Einkauf"),
-      dishes: h("button", { class: "tab", onclick: () => this.select("dishes") }, Icons.get("dish", 24), "Gerichte"),
-      tasks: h("button", { class: "tab", onclick: () => this.select("tasks") }, Icons.get("tasks", 24), "Haushalt")
+      shopping: h("button", { class: "tab", onclick: () => this.select("shopping") }, icon("cart"), "Einkauf"),
+      dishes: h("button", { class: "tab", onclick: () => this.select("dishes") }, icon("dish"), "Gerichte"),
+      tasks: h("button", { class: "tab", onclick: () => this.select("tasks") }, icon("tasks"), "Haushalt")
     };
+    // Rote Markierung am Haushalt-Reiter, sobald Aufgaben fällig sind
+    this.tasks.onDue = (n) => {
+      this.tabButtons.tasks.classList.toggle("alert", n > 0);
+      this.tabButtons.tasks.setAttribute("aria-label", n > 0 ? `Haushalt, ${n} fällig` : "Haushalt");
+    };
+    this.tasks.render();
     const tabbar = h("nav", { class: "tabbar" }, this.tabButtons.shopping, this.tabButtons.dishes, this.tabButtons.tasks);
     this.offline = h("div", { class: "status hidden" }, "Offline");
 
@@ -1189,8 +1493,8 @@ class App {
     this.select("shopping"); // App startet immer mit der Einkaufsliste
 
     // Ampel regelmäßig aktualisieren (Zeit vergeht auch ohne Änderungen)
-    setInterval(() => { this.tasks.render(); this.dishes.checkWeek(); }, 60000);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) { this.tasks.render(); this.dishes.checkWeek(); } });
+    setInterval(() => { this.tasks.render(); this.dishes.checkDay(); }, 60000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) { this.tasks.render(); this.dishes.checkDay(); } });
     const updateOnline = () => this.offline.classList.toggle("hidden", navigator.onLine);
     window.addEventListener("online", updateOnline);
     window.addEventListener("offline", updateOnline);
