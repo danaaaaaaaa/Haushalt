@@ -11,6 +11,7 @@
 //    ItemListField    – Eingabefeld mit entfernbaren Einträgen (Gruppen, Zutaten)
 //    MenuSync         – gleicht die Einkaufsliste mit dem Menü ab
 //    ShoppingView     – Einkaufsliste inkl. Vorschläge und Gruppen
+//    PhotoHelper      – Gerichte-Fotos verkleinern
 //    DragSort         – Zeilen per Ziehen umsortieren
 //    DishesView       – Gerichte, Abstimmung, Menü, Vorschläge
 //    TasksView        – Aufgaben, Ampel, Score
@@ -819,6 +820,29 @@ class ShoppingView {
 }
 
 // =====================================================================
+//  PhotoHelper: Foto verkleinern, damit es als kleines Bild direkt im Gericht gespeichert werden kann
+//  (kein Firebase Storage nötig; ca. 40–80 KB je Foto, Firestore erlaubt 1 MB je Dokument)
+// =====================================================================
+class PhotoHelper {
+  static MAX_SIDE = 640;
+  static QUALITY = 0.72;
+
+  // Liefert das verkleinerte Bild als JPEG-Data-URL
+  static async shrink(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((ok, fail) => { const i = new Image(); i.onload = () => ok(i); i.onerror = fail; i.src = url; });
+      const scale = Math.min(1, PhotoHelper.MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(img.naturalWidth * scale);
+      canvas.height = Math.round(img.naturalHeight * scale);
+      canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL("image/jpeg", PhotoHelper.QUALITY);
+    } finally { URL.revokeObjectURL(url); }
+  }
+}
+
+// =====================================================================
 //  DragSort: Zeilen per Ziehen am Griff umsortieren.
 //  Die gezogene Zeile folgt dem Finger und tauscht live den Platz mit ihren Nachbarn.
 //  Zeilen müssen die Klasse "filled" und data-id haben; onDrop(ids) bekommt die neue Reihenfolge.
@@ -873,7 +897,7 @@ class DragSort {
 // =====================================================================
 //  DishesView: Gerichte, Abstimmung, Menü der nächsten Tage, Abgleich mit der Einkaufsliste
 //  Daten:
-//    dishes/{id}        = { name, ingredients, effort (1–5) }
+//    dishes/{id}        = { name, ingredients, effort (1–5), photo (verkleinertes JPEG als Text, optional) }
 //    meta/member-{id}   = { name, color }          (ein Profil je Gerät/Person)
 //    menu/queue         = { order: [gerichtId], votes: { gerichtId: { personId: true } }, start: "JJJJ-MM-TT" }
 //  Ablauf: Wer für ein Gericht stimmt, nimmt es in die Reihenfolge auf. Das erste Gericht gehört zu "start"
@@ -1077,10 +1101,18 @@ class DishesView {
     });
     Modal.open(
       h("h3", {}, dish.name),
+      dish.photo ? h("img", { class: "dish-photo-big", src: dish.photo, alt: "" }) : null,
       h("p", { class: "hint" }, `${Week.DAYS[slot.day]}, ${slot.date.getDate()}.${slot.date.getMonth() + 1}. · Ziehe den Griff im Menü, um die Reihenfolge zu ändern.`),
+      h("div", { class: "field" }, h("label", {}, "Zutaten"), h("p", { class: "ing-text" }, (dish.ingredients || []).join(", "))),
       h("div", { class: "field" }, h("label", {}, "Stimmen"), h("div", { class: "voters" }, ...voters)),
       h("button", { class: "btn soft block", onclick: () => { Modal.close(); this.vote(dish); } }, mine ? "Meine Stimme zurückziehen" : "Auch dafür stimmen"),
       h("button", { class: "btn danger block", onclick: () => { Modal.close(); this.removeFromMenu(dish); } }, "Aus dem Menü nehmen"));
+  }
+
+  // Foto groß ansehen
+  openPhoto(dish) {
+    Modal.open(h("h3", {}, dish.name), h("img", { class: "dish-photo-big", src: dish.photo, alt: "" }),
+      h("button", { class: "btn block", onclick: () => Modal.close() }, "Schließen"));
   }
 
   render() { this.renderPlan(); this.renderSuggestions(); this.renderSort(); this.renderList(); }
@@ -1192,6 +1224,7 @@ class DishesView {
     if (mine) check.style.background = this.member(this.me).color;
     return h("div", { class: "dish" + (on ? " on" : "") },
       check,
+      dish.photo ? h("img", { class: "dish-photo", src: dish.photo, alt: "", onclick: () => this.openPhoto(dish) }) : null,
       h("button", { class: "dish-main", onclick: () => this.vote(dish) },
         h("span", { class: "dish-title" }, h("span", { class: "dish-name" }, dish.name), this.voteDots(dish.id)),
         h("span", { class: "dish-ing" }, (dish.ingredients || []).join(", "))),
@@ -1222,12 +1255,31 @@ class DishesView {
       return b;
     });
 
+    // Foto: aufnehmen oder aus der Mediathek wählen (iPhone fragt selbst), verkleinert im Gericht speichern
+    let photo = dish?.photo ?? "";
+    const preview = h("div", { class: "photo-preview" });
+    // Zwei Eingaben: "capture" öffnet direkt die Kamera, ohne "capture" die Fotogalerie
+    const camera = h("input", { type: "file", accept: "image/*", capture: "environment", class: "hidden" });
+    const gallery = h("input", { type: "file", accept: "image/*", class: "hidden" });
+    const showPhoto = () => {
+      preview.replaceChildren(...(photo
+        ? [h("img", { src: photo, alt: "" }), h("button", { class: "btn soft", type: "button", onclick: () => { photo = ""; showPhoto(); } }, "Foto entfernen")]
+        : []));
+    };
+    [camera, gallery].forEach((input) => input.addEventListener("change", async () => {
+      const file = input.files[0];
+      if (!file) return;
+      try { photo = await PhotoHelper.shrink(file); showPhoto(); } catch { Toast.show("Das Foto konnte nicht gelesen werden.", "info"); }
+      input.value = "";
+    }));
+    showPhoto();
+
     const save = () => {
       ingredients.add(false); // noch nicht bestätigte Eingabe nicht verlieren
       const n = name.value.trim();
       if (!n) return name.focus();
       if (!ingredients.items.length) return ingredients.input.focus();
-      const data = { name: n, ingredients: ingredients.items, effort };
+      const data = { name: n, ingredients: ingredients.items, effort, photo };
       if (dish) {
         this.repo.updateDish(dish.id, data);
         // Ist das Gericht im Menü, die Einkaufsliste mit den geänderten Zutaten abgleichen
@@ -1250,6 +1302,10 @@ class DishesView {
       h("div", { class: "field" }, h("label", {}, "Name"), name),
       h("div", { class: "field" }, h("label", {}, "Aufwand (1 = schnell, 5 = aufwendig)"), h("div", { class: "effort-pick" }, ...buttons)),
       h("div", { class: "field" }, h("label", {}, "Zutaten"), ingredients.el),
+      h("div", { class: "field" }, h("label", {}, "Foto"), preview, camera, gallery,
+        h("div", { class: "row" },
+          h("button", { class: "btn soft", type: "button", onclick: () => camera.click() }, "Foto aufnehmen"),
+          h("button", { class: "btn soft", type: "button", onclick: () => gallery.click() }, "Aus Galerie wählen"))),
       h("button", { class: "btn primary block", onclick: save }, "Speichern"),
       dish && h("button", { class: "btn danger block", onclick: remove }, "Löschen"));
   }
